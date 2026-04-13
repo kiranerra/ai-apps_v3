@@ -98,6 +98,7 @@ CRITICAL RULES:
 4. Only proceed after you receive the actual Observation
 5. After "Final:" output ONLY plain text - do NOT use Thought/Action/Args format
 """).strip()
+6. If latitude/longitude is in the Southern or Western hemisphere, use negative values as appropriate"
 
 # ── 6. TAO run helper ───────────────────────────────────────────────────────
 def run(question: str) -> str:

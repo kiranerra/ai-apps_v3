@@ -1,25 +1,31 @@
 #!/usr/bin/env python3
 """
-Lab 5: RAG-Enhanced Agentic Weather Agent
-────────────────────────────────────────────────────────────────────
-A true agentic RAG workflow combining:
-- Lab 2's agent pattern (TAO loop with LLM-driven tool selection)
-- Lab 3's MCP server (weather, geocoding, and now RAG search tools)
-- Lab 4's vector database (ChromaDB with office PDF data)
+Lab 8: Conversational RAG Agent with Memory
+═══════════════════════════════════════════════════════════════════════
+Evolves the Lab 6 deployable agent into a truly conversational system:
+- Maintains CONVERSATION MEMORY across queries (last 5 exchanges)
+- Enhanced system prompt handles diverse query types (not just weather)
+- Smarter tool routing: the LLM decides WHICH tools to use based on
+  the question — office info, service queries, comparisons, follow-ups
+- Follow-up questions ("What services do they offer?") use memory to
+  resolve pronouns and maintain context
 
-The LLM controls the entire workflow, deciding which tools to call
-and when to stop — just like the agents in Labs 2 and 3.
+Tools Available (all via MCP server)
+------------------------------------
+1. search_offices(query)              → text chunks from office vector DB
+2. find_offices_by_service(service)   → offices offering a specific service
+3. list_all_offices()                 → all office entries for overview
+4. geocode_location(name)             → lat/lon coordinates
+5. get_weather(lat, lon)              → current weather in Celsius
+6. convert_c_to_f(c)                  → temperature in Fahrenheit
 
-Tools Available to the Agent (ALL via MCP server)
---------------------------------------------------
-1. search_offices(query) → text chunks from office vector DB
-2. geocode_location(name) → lat/lon coordinates
-3. get_weather(lat, lon)  → current weather in Celsius
-4. convert_c_to_f(c)      → temperature in Fahrenheit
-
-Prerequisites
--------------
-- MCP server running: python mcp_server.py (Lab 5 version with search_offices)
+Key Changes from Lab 6
+------------------------------------------
+- Adds conversation memory (list of Q&A pairs passed to the LLM)
+- Enhanced system prompt teaches the agent to handle 5 query types
+- run_agent() now accepts and returns memory for Gradio state
+- Agent decides whether to fetch weather based on question type
+- Supports follow-up questions via memory context
 """
 
 # ────────────────────────── standard libs ───────────────────────────
@@ -31,15 +37,24 @@ from pathlib import Path
 
 # ────────────────────────── third-party libs ────────────────────────
 from fastmcp import Client
-from fastmcp.exceptions import ToolError
-from langchain_ollama import ChatOllama
+
+# ────────────────────────── our modules ─────────────────────────────
+from llm_provider import get_llm
+from guardrails import check_input, check_tool_result, check_output
 
 # ╔══════════════════════════════════════════════════════════════════╗
 # ║ 1.  Configuration                                               ║
 # ╚══════════════════════════════════════════════════════════════════╝
-MCP_ENDPOINT     = "http://127.0.0.1:8000/mcp/" # MCP server from Lab 5
 
-# TODO: Set up regex patterns for parsing LLM responses
+# Regex for parsing LLM responses (same pattern as earlier labs)
+ACTION_RE = re.compile(r"Action:\s*(\w+)", re.IGNORECASE)
+ARGS_RE   = re.compile(r"Args:\s*(\{.*?\})(?:\s|$)", re.S | re.IGNORECASE)
+
+# MCP server subprocess — starts mcp_server.py via stdio
+MCP_SERVER = str(Path(__file__).parent / "mcp_stdio_wrapper.py")
+
+# Maximum conversation exchanges to keep in memory
+MAX_MEMORY = 5
 
 # ╔══════════════════════════════════════════════════════════════════╗
 # ║ 2.  MCP result unwrapper                                        ║
@@ -67,51 +82,188 @@ def unwrap(obj):
             return numeric_vals[0]
     return obj
 
-# Construct the system prompt
+# ╔══════════════════════════════════════════════════════════════════╗
+# ║ 3.  System prompt — enhanced for diverse queries + memory        ║
+# ╚══════════════════════════════════════════════════════════════════╝
 SYSTEM = textwrap.dedent("""
-You are an office information agent. You answer questions about company
-offices by searching a database and looking up live weather data.
+You are an intelligent office information assistant with memory of our
+conversation. You answer questions about company offices using database
+search, live weather data, and analytical reasoning.
 
+You have these tools:
 
-Examples:
+search_offices(query: str)
+    Searches the office database for matching information.
+    Returns: text chunks — each chunk is one row from the office table
+    with fields in this order, separated by spaces:
+      Office Name | Address | Number of Employees | Revenue (USD) | Services Offered
+    Example chunk: "HQ 123 Main St, New York, NY 200 15M Corporate Operations, Finance"
+    means: name=HQ, address=123 Main St New York NY, 200 employees,
+    $15M revenue, services=Corporate Operations and Finance.
+    Use for questions about a specific office.
 
-# Fill in examples
+find_offices_by_service(service: str)
+    Finds offices that offer a specific service type.
+    Returns: text chunks (same format as search_offices).
+    Use when asked "which offices do X?" or "where is Y offered?"
 
-When you have gathered all the information, respond with:
+list_all_offices()
+    Lists all offices with details. No arguments needed.
+    Returns: text chunks (same format as search_offices).
+    Use for overview, counting, or broad comparison questions.
+
+geocode_location(name: str)
+    Converts a city name to coordinates.
+    Returns: {"latitude": float, "longitude": float, "name": str}
+
+get_weather(lat: float, lon: float)
+    Gets current weather for given coordinates.
+    Returns: {"temperature": float, "code": int, "conditions": str}
+    Temperature is in Celsius.
+
+convert_c_to_f(c: float)
+    Converts Celsius to Fahrenheit.
+    Returns: float
+
+IMPORTANT: Respond with EXACTLY ONE step at a time — a single
+Thought/Action/Args triplet. Wait for the Observation before continuing.
+
+Thought: <your reasoning about what to do next>
+Action: <exact tool name only>
+Args: <valid JSON arguments for the tool>
+
+QUERY TYPES — choose tools based on the question:
+
+1. OFFICE + WEATHER ("Tell me about HQ"):
+   search_offices → geocode_location → get_weather → convert_c_to_f → DONE
+   Final answer format: state the office city, the current weather
+   (conditions and temperature in °F), and one interesting fact about
+   that city from your own knowledge.
+
+2. SERVICE QUERY ("Which offices do Tech Development?"):
+   find_offices_by_service → DONE  (no weather needed)
+
+3. COMPARISON ("Compare Tokyo and London offices"):
+   search_offices for first → search_offices for second → DONE
+
+4. FOLLOW-UP ("What services do they offer?"):
+   Use conversation history to figure out what "they" refers to,
+   then search_offices with that office name → DONE
+
+5. OVERVIEW ("How many offices are there?" or "List all offices"):
+   list_all_offices → DONE
+
+When you have gathered all information, respond with:
 Thought: I have all the information needed
 Action: DONE
 Args: {}
+Final: <a helpful summary answering the user's question>
 
-# Add Rules
+Do NOT put arguments on the Action line. Arguments go ONLY in Args as JSON.
+
+RULES:
+1. Use conversation history to understand follow-up questions and pronouns
+2. Choose the RIGHT tools for the query type — do NOT always get weather
+3. Only get weather when the question is specifically about an office
+   (type 1) or the user explicitly asks about weather
+4. For service or comparison queries, just summarize the office data
+5. The FIRST search result is the most relevant — use the city from it
+6. When geocoding, use ONLY the city name (e.g. "New York" not "New York, NY")
+7. Office details MUST come from tool results — do NOT invent them.
+   Remember the data format: Name, Address, Employees, Revenue, Services.
+   Do NOT confuse revenue with square footage or other metrics.
+8. You may add one interesting fact about the city from your own knowledge
+9. Respond with ONLY ONE Thought/Action/Args per message — NEVER plan ahead
 """).strip()
 
 # ╔══════════════════════════════════════════════════════════════════╗
-# ║ 4.  TAO agent loop — the LLM decides which tools to call        ║
+# ║ 4.  Async TAO agent loop (with conversation memory)              ║
 # ╚══════════════════════════════════════════════════════════════════╝
-async def run(prompt: str, max_steps: int = 10) -> None:
-# Run the agentic RAG loop where the LLM drives the workflow.
+async def _run_agent_async(prompt: str, memory: list = None,
+                           max_steps: int = 12) -> tuple:
+    """
+    Run the TAO agent loop with conversation memory.
 
-    # Track gathered data for the final display
-    context = {
-        "office_info": None,
-        "city": None,
-        "conditions": None,
-        "temp_f": None,
-    }
+    Memory is a list of (question, answer) tuples from previous
+    exchanges. The last MAX_MEMORY exchanges are included in the
+    system prompt so the LLM can understand follow-up questions.
+
+    Returns
+    -------
+    tuple of (response_text, updated_memory_list)
+    """
+    memory = list(memory) if memory else []
+
+    # ── Guardrail: check user input before the LLM sees it ───────
+    is_safe, prompt = check_input(prompt)
+    if not is_safe:
+        print(f"\n⚠️  Prompt blocked by guardrails.")
+        return prompt, memory          # prompt holds the refusal message
+
+    llm = get_llm()
+
+    # ── Build memory context for the system prompt ────────────────
+    memory_context = ""
+    if memory:
+        lines = ["\nCONVERSATION HISTORY (use to understand follow-ups):"]
+        for q, a in memory[-MAX_MEMORY:]:
+            lines.append(f"  User asked: {q}")
+            lines.append(f"  You answered: {a[:200]}")
+        memory_context = "\n".join(lines)
+
+    messages = [
+        {"role": "system", "content": SYSTEM + memory_context},
+        {"role": "user",   "content": prompt},
+    ]
 
     print("\n" + "="*60)
     print("RAG Agent — Thought / Action / Observation")
+    if memory:
+        print(f"  (Memory: {len(memory)} previous exchange(s))")
     print("="*60 + "\n")
 
-    async with Client(MCP_ENDPOINT) as mcp:
+    # Start MCP server as subprocess and connect via stdio
+    async with Client(MCP_SERVER) as mcp:
         for step in range(1, max_steps + 1):
             print(f"[Step {step}]")
 
-#  Get what to do next from the LLM
+            # Ask the LLM what to do next
+            response = llm.invoke(messages).content.strip()
+            print(response)
+
+            # Parse the Action from the response
+            action_match = ACTION_RE.search(response)
+            if not action_match:
+                print("\nError: Could not parse Action from response\n")
+                break
+
+            action = action_match.group(1).lower()
 
             # ── Check if the agent decided it is done ─────────────────
+            if action == "done":
+                # Some models include "Final:" in the DONE response;
+                # others omit it.  If missing, ask the LLM once more.
+                if "Final:" not in response:
+                    messages.append({"role": "assistant", "content": response})
+                    messages.append({"role": "user", "content":
+                        "Now provide your Final: summary."})
+                    response = llm.invoke(messages).content.strip()
+                    print(response)
 
-                return
+                print("\n" + "="*60)
+                if "Final:" in response:
+                    final = response.split("Final:", 1)[1].strip()
+                else:
+                    # Model gave the summary as plain text
+                    final = response.strip()
+
+                # ── Guardrail: sanitise output before user sees it ─
+                final = check_output(final)
+                print(f"\n{final}\n")
+
+                # ── Update memory with this exchange ──────────────
+                memory.append((prompt, final))
+                return final, memory
 
             # ── Parse the Args ────────────────────────────────────────
             args_match = ARGS_RE.search(response)
@@ -129,51 +281,96 @@ async def run(prompt: str, max_steps: int = 10) -> None:
             print(f"\n-> Calling: {action}({json.dumps(args)})")
 
             try:
-# call tool via MCP
-            except ToolError as e:
-                result = f"Error: {e}"
+                raw = await mcp.call_tool(action, args)
+                result = unwrap(raw)
             except Exception as e:
                 result = f"Error: {type(e).__name__}: {e}"
 
-            # Store relevant context from tool results
-            if action == "search_offices":
-                context["office_info"] = str(result).split("\n")[0][:200]
-            elif action == "geocode_location" and isinstance(result, dict):
-                context["city"] = result.get("name")
-            elif action == "get_weather" and isinstance(result, dict):
-                context["conditions"] = result.get("conditions")
-            elif action == "convert_c_to_f" and isinstance(result, (int, float)):
-                context["temp_f"] = float(result)
-
-            # Format the observation and show it
+            # Format the observation
             if isinstance(result, (dict, float, int)):
                 obs_text = json.dumps(result)
             else:
                 obs_text = str(result)
+
+            # ── Guardrail: check tool result for injected content ──
+            _safe, obs_text = check_tool_result(action, obs_text)
+            if not _safe:
+                print(f"⚠️  Tool result sanitised by guardrails.")
+
             print(f"Observation: {obs_text}\n")
 
-            # Feed the observation back to the LLM
-            messages.append({"role": "assistant", "content": response})
+            # Feed the observation back to the LLM.
+            # Truncate to the first Thought/Action/Args triplet only —
+            # some models plan multiple steps at once which confuses
+            # the loop if appended in full.
+            first_step = response[:args_match.end()]
+            messages.append({"role": "assistant", "content": first_step})
             messages.append({"role": "user",
                              "content": f"Observation: {obs_text}"})
 
-        print(f"\nReached maximum steps ({max_steps}).\n")
+    fallback = "Reached maximum steps without completing."
+    memory.append((prompt, fallback))
+    return fallback, memory
+
 
 # ╔══════════════════════════════════════════════════════════════════╗
-# ║ 5.  Interactive loop                                             ║
+# ║ 5.  Synchronous wrapper (for Gradio and command-line use)       ║
+# ╚══════════════════════════════════════════════════════════════════╝
+def run_agent(prompt: str, memory: list = None,
+              max_steps: int = 12) -> tuple:
+    """
+    Synchronous entry point that Gradio and the command line use.
+
+    Parameters
+    ----------
+    prompt : str
+        The user's question
+    memory : list, optional
+        List of (question, answer) tuples from previous exchanges
+    max_steps : int
+        Maximum TAO loop iterations
+
+    Returns
+    -------
+    tuple of (response_text, updated_memory_list)
+    """
+    return asyncio.run(_run_agent_async(prompt, memory, max_steps))
+
+
+# ╔══════════════════════════════════════════════════════════════════╗
+# ║ 6.  Interactive loop (with persistent memory)                    ║
 # ╚══════════════════════════════════════════════════════════════════╝
 if __name__ == "__main__":
-    print("="*60)
-    print("RAG-Enhanced Office Weather Agent")
-    print("="*60)
+    print("=" * 60)
+    print("Office Agent (Conversational — with Memory)")
+    print("=" * 60)
     print("\nAsk about any office (e.g. 'Tell me about HQ')")
+    print("Then try follow-ups (e.g. 'What services do they offer?')")
+    print("Type 'memory' to see conversation history")
+    print("Type 'clear' to reset memory")
     print("Type 'exit' to quit\n")
+
+    memory = []
 
     while True:
         prompt = input("User: ").strip()
         if prompt.lower() == "exit":
             print("Goodbye!")
             break
+        if prompt.lower() == "memory":
+            if memory:
+                print(f"\n--- Conversation Memory ({len(memory)} exchanges) ---")
+                for i, (q, a) in enumerate(memory, 1):
+                    print(f"  {i}. Q: {q}")
+                    print(f"     A: {a[:100]}...")
+                print()
+            else:
+                print("\n(No conversation history yet)\n")
+            continue
+        if prompt.lower() == "clear":
+            memory = []
+            print("\nMemory cleared.\n")
+            continue
         if prompt:
-            asyncio.run(run(prompt))
+            result, memory = run_agent(prompt, memory=memory)
             print()
